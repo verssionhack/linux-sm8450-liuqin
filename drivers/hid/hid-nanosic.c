@@ -88,6 +88,16 @@ static const u8 nanosic_version_command[NANOSIC_VERSION_COMMAND_LEN] = {
 	0x4c, 0x32, 0x00, 0x4f, 0x30, 0x80, 0x18, 0x01, 0x00, 0x18,
 };
 
+/*
+ * Caps Lock LED command ID on the Nanosic feature channel
+ * (4e 31 80 38 <cmd> 01 <val> <sum>).
+ * WN8030 (Pad 5 / 6 / 6 Pro): 0x26 (on=0x01, off=0x00).
+ * Newer MCUs (Pad 7):         0x2e (on=0xfd, off=0xfc).
+ */
+static unsigned int capslock_cmd = 0x26;
+module_param(capslock_cmd, uint, 0644);
+MODULE_PARM_DESC(capslock_cmd, "Nanosic Caps Lock LED feature command (0x26 for WN8030, 0x2e for newer MCUs)");
+
 /* Report IDs, which double as the framing's subpacket tags. */
 #define NANOSIC_ID_MOUSE		0x02
 #define NANOSIC_ID_KEYBOARD		0x05
@@ -448,6 +458,7 @@ enum nanosic_i2c_operation {
 	NANOSIC_I2C_DATA_READ,
 	NANOSIC_I2C_VERSION_WRITE,
 	NANOSIC_I2C_VERSION_READ,
+	NANOSIC_I2C_LED_WRITE,
 };
 
 struct nanosic {
@@ -460,10 +471,12 @@ struct nanosic {
 	/* Serialises the wake line, the awake flag and the I2C buffers. */
 	struct mutex lock;
 	struct delayed_work idle_work;
+	struct work_struct led_work;
 	unsigned long wake_deadline;
 	bool awake;
 	bool suspended;
 	bool data_pending;
+	u8 led_state;
 
 	int data_irq;
 	bool data_irq_wake_enabled;
@@ -548,6 +561,8 @@ static const char *nanosic_i2c_operation_name(enum nanosic_i2c_operation operati
 		return "version-write";
 	case NANOSIC_I2C_VERSION_READ:
 		return "version-read";
+	case NANOSIC_I2C_LED_WRITE:
+		return "led-write";
 	default:
 		return "none";
 	}
@@ -945,6 +960,72 @@ static int nanosic_hid_parse(struct hid_device *hid)
 				nanosic_hid_info[index].rdesc_size);
 }
 
+static int nanosic_write_capslock_led(struct nanosic *nano, bool on)
+{
+	struct i2c_client *client = nano->client;
+	u8 cmd[NANOSIC_VERSION_COMMAND_LEN] = {};
+	u8 val;
+	u8 sum = 0;
+	unsigned int i;
+	struct i2c_msg msg = {
+		.addr = client->addr,
+		.len = sizeof(cmd),
+		.buf = cmd,
+	};
+
+	lockdep_assert_held(&nano->lock);
+
+	if (capslock_cmd == 0x2e)
+		val = on ? 0xfd : 0xfc;
+	else
+		val = on ? 0x01 : 0x00;
+
+	cmd[0] = client->addr;
+	cmd[1] = 0x32;
+	cmd[2] = 0x00;
+	cmd[3] = 0x4e;
+	cmd[4] = 0x31;
+	cmd[5] = 0x80;
+	cmd[6] = 0x38;
+	cmd[7] = (u8)capslock_cmd;
+	cmd[8] = 0x01;
+	cmd[9] = val;
+	for (i = 3; i <= 9; i++)
+		sum += cmd[i];
+	cmd[10] = sum;
+
+	return nanosic_i2c_transfer(nano, &msg, 1, NANOSIC_I2C_LED_WRITE);
+}
+
+static void nanosic_led_work(struct work_struct *work)
+{
+	struct nanosic *nano = container_of(work, struct nanosic, led_work);
+	bool caps_on = !!(READ_ONCE(nano->led_state) & BIT(1));
+	bool was_awake;
+	int ret;
+
+	guard(mutex)(&nano->lock);
+
+	if (nano->suspended)
+		return;
+
+	was_awake = nano->awake;
+	nanosic_wake(nano);
+	if (!was_awake)
+		usleep_range(NANOSIC_I2C_RETRY_US,
+			     NANOSIC_I2C_RETRY_US + 500);
+
+	ret = nanosic_write_capslock_led(nano, caps_on);
+	if (ret) {
+		usleep_range(NANOSIC_I2C_RETRY_US,
+			     NANOSIC_I2C_RETRY_US + 500);
+		ret = nanosic_write_capslock_led(nano, caps_on);
+	}
+	if (ret)
+		dev_dbg(&nano->client->dev,
+			"caps lock led write failed: %d\n", ret);
+}
+
 static int nanosic_hid_raw_request(struct hid_device *hid,
 				   unsigned char reportnum, u8 *buf, size_t len,
 				   unsigned char rtype, int reqtype)
@@ -966,16 +1047,31 @@ static int nanosic_hid_raw_request(struct hid_device *hid,
 		return 2;
 	}
 
+	if (hid == nano->hid[NANOSIC_HID_KEYBOARD] && len >= 2 &&
+	    rtype == HID_OUTPUT_REPORT && reqtype == HID_REQ_SET_REPORT &&
+	    reportnum == NANOSIC_ID_KEYBOARD) {
+		WRITE_ONCE(nano->led_state, buf[1]);
+		schedule_work(&nano->led_work);
+		return len;
+	}
+
 	return -EOPNOTSUPP;
 }
 
-/*
- * No output_report and no writable raw_request: the keyboard descriptor
- * declares the five boot-protocol LEDs, but no command for setting them is
- * known on the downstream side of the bridge, and the vendor driver never sent
- * one either. Caps Lock therefore has no indicator; the alternative would be
- * guessing at bytes to write onto the bus.
- */
+static int nanosic_hid_output_report(struct hid_device *hid, u8 *buf,
+				     size_t len)
+{
+	struct nanosic *nano = dev_get_drvdata(hid->dev.parent);
+
+	if (hid != nano->hid[NANOSIC_HID_KEYBOARD] || len < 2 ||
+	    buf[0] != NANOSIC_ID_KEYBOARD)
+		return -EINVAL;
+
+	WRITE_ONCE(nano->led_state, buf[1]);
+	schedule_work(&nano->led_work);
+	return len;
+}
+
 static const struct hid_ll_driver nanosic_hid_ll_driver = {
 	.start = nanosic_hid_start,
 	.stop = nanosic_hid_stop,
@@ -983,6 +1079,7 @@ static const struct hid_ll_driver nanosic_hid_ll_driver = {
 	.close = nanosic_hid_close,
 	.parse = nanosic_hid_parse,
 	.raw_request = nanosic_hid_raw_request,
+	.output_report = nanosic_hid_output_report,
 };
 
 static void nanosic_destroy_hid(void *data)
@@ -1037,6 +1134,7 @@ static void nanosic_power_off(void *data)
 {
 	struct nanosic *nano = data;
 
+	cancel_work_sync(&nano->led_work);
 	cancel_delayed_work_sync(&nano->idle_work);
 	gpiod_set_value_cansleep(nano->wake_gpio, 0);
 	gpiod_set_value_cansleep(nano->reset_gpio, 1);
@@ -1122,6 +1220,7 @@ static int nanosic_probe(struct i2c_client *client)
 		return ret;
 
 	INIT_DELAYED_WORK(&nano->idle_work, nanosic_idle_work);
+	INIT_WORK(&nano->led_work, nanosic_led_work);
 
 	/*
 	 * Only these two lines and the rail. The hall GPIOs stay with
@@ -1202,6 +1301,7 @@ static int nanosic_suspend(struct device *dev)
 		gpiod_set_value_cansleep(nano->wake_gpio, 0);
 		nano->awake = false;
 	}
+	cancel_work_sync(&nano->led_work);
 	cancel_delayed_work_sync(&nano->idle_work);
 
 	if (!device_may_wakeup(dev))
