@@ -306,6 +306,33 @@ static bool qca_get_alt_nvm_file(char *filename, size_t max_size)
 	return false;
 }
 
+static bool qca_is_liuqin(struct hci_dev *hdev)
+{
+	struct device_node *root;
+	const char *model = NULL;
+	bool match = false;
+
+	if (of_machine_is_compatible("xiaomi,liuqin"))
+		return true;
+
+	if (hdev && hdev->dev.parent &&
+	    of_property_read_bool(hdev->dev.parent->of_node, "xiaomi,liuqin-coex-nvm"))
+		return true;
+
+	/* ABL's DTBO overlay rewrites root /compatible to qcom,cape-mtp,
+	 * while preserving /model ("Liuqin based on ...").
+	 */
+	root = of_find_node_by_path("/");
+	if (root) {
+		if (!of_property_read_string(root, "model", &model) &&
+		    model && strstr(model, "Liuqin"))
+			match = true;
+		of_node_put(root);
+	}
+
+	return match;
+}
+
 static void qca_liuqin_nvm_override(struct hci_dev *hdev, u16 tag_id,
 				    u16 tag_len, u8 *data, bool is_gf)
 {
@@ -530,7 +557,7 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 
 			default:
 				if (soc_type == QCA_WCN6855 &&
-				    of_machine_is_compatible("xiaomi,liuqin"))
+				    qca_is_liuqin(hdev))
 					qca_liuqin_nvm_override(hdev, tag_id, tag_len,
 								tlv_nvm->data, is_gf);
 				break;

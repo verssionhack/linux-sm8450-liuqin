@@ -12,6 +12,7 @@
 
 #include <video/mipi_display.h>
 
+#include <drm/drm_crtc.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
@@ -37,12 +38,14 @@ to_nt36532(struct drm_panel *panel)
 struct panel_desc {
 	unsigned long mode_flags;
 	enum mipi_dsi_pixel_format format;
-	struct drm_display_mode drm_mode;
+	const struct drm_display_mode *modes;
+	unsigned int num_modes;
 
 	const struct mipi_dsi_device_info dsi_info;
 	int (*init_sequence)(struct nt36532 *ctx);
 	void (*reset_sequence)(struct nt36532 *ctx);
 	struct drm_dsc_config dsc;
+	bool has_pipa_fps_cmds;
 };
 
 static struct mipi_dsi_device *nt36532_cmd_dsi(struct nt36532 *ctx)
@@ -270,8 +273,8 @@ static int pipa_init_sequence(struct nt36532 *ctx)
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb3, 0x40);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb2, 0x91);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb3, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb2, 0x00);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x90, 0x03);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x91,
 			       0x89, 0x28, 0x00, 0x14, 0xd2, 0x00, 0x01, 0xf4,
@@ -416,34 +419,80 @@ static int yudi_init_sequence(struct nt36532 *ctx)
 	return dsi_ctx.accum_err;
 }
 
-static const struct drm_display_mode pipa_mode_120 = {
-	.clock = (1800 + 200 + 4 + 92) * (2880 + 26 + 2 + 214) * 120 / 1000,
-	.hdisplay = 1800,
-	.hsync_start = 1800 + 200,
-	.hsync_end = 1800 + 200 + 4,
-	.htotal = 1800 + 200 + 4 + 92,
-	.vdisplay = 2880,
-	.vsync_start = 2880 + 26,
-	.vsync_end = 2880 + 26 + 2,
-	.vtotal = 2880 + 26 + 2 + 214,
-	.width_mm = 148,
-	.height_mm = 237,
-	.type = DRM_MODE_TYPE_DRIVER,
+static const struct drm_display_mode pipa_modes[] = {
+	{
+		.clock = ((1800 + 200 + 4 + 92) * (2880 + 26 + 2 + 214) * 144 + 500) / 1000,
+		.hdisplay = 1800,
+		.hsync_start = 1800 + 200,
+		.hsync_end = 1800 + 200 + 4,
+		.htotal = 1800 + 200 + 4 + 92,
+		.vdisplay = 2880,
+		.vsync_start = 2880 + 26,
+		.vsync_end = 2880 + 26 + 2,
+		.vtotal = 2880 + 26 + 2 + 214,
+		.width_mm = 148,
+		.height_mm = 237,
+		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+	},
+	{
+		.clock = (1800 + 200 + 4 + 92) * (2880 + 26 + 2 + 214) * 120 / 1000,
+		.hdisplay = 1800,
+		.hsync_start = 1800 + 200,
+		.hsync_end = 1800 + 200 + 4,
+		.htotal = 1800 + 200 + 4 + 92,
+		.vdisplay = 2880,
+		.vsync_start = 2880 + 26,
+		.vsync_end = 2880 + 26 + 2,
+		.vtotal = 2880 + 26 + 2 + 214,
+		.width_mm = 148,
+		.height_mm = 237,
+		.type = DRM_MODE_TYPE_DRIVER,
+	},
+	{
+		.clock = ((1800 + 200 + 4 + 92) * (2880 + 26 + 2 + 214) * 90 + 500) / 1000,
+		.hdisplay = 1800,
+		.hsync_start = 1800 + 200,
+		.hsync_end = 1800 + 200 + 4,
+		.htotal = 1800 + 200 + 4 + 92,
+		.vdisplay = 2880,
+		.vsync_start = 2880 + 26,
+		.vsync_end = 2880 + 26 + 2,
+		.vtotal = 2880 + 26 + 2 + 214,
+		.width_mm = 148,
+		.height_mm = 237,
+		.type = DRM_MODE_TYPE_DRIVER,
+	},
+	{
+		.clock = ((1800 + 200 + 4 + 92) * (2880 + 26 + 2 + 214) * 60 + 500) / 1000,
+		.hdisplay = 1800,
+		.hsync_start = 1800 + 200,
+		.hsync_end = 1800 + 200 + 4,
+		.htotal = 1800 + 200 + 4 + 92,
+		.vdisplay = 2880,
+		.vsync_start = 2880 + 26,
+		.vsync_end = 2880 + 26 + 2,
+		.vtotal = 2880 + 26 + 2 + 214,
+		.width_mm = 148,
+		.height_mm = 237,
+		.type = DRM_MODE_TYPE_DRIVER,
+	},
 };
 
-static const struct drm_display_mode yudi_mode_120 = {
-	.clock = 2 * (1440 + 65 + 10 + 38) * (1800 + 26 + 2 + 118) * 120 / 1000,
-	.hdisplay = 2 * (1440),
-	.hsync_start = 2 * (1440 + 65),
-	.hsync_end = 2 * (1440 + 65 + 10),
-	.htotal = 2 * (1440 + 65 + 10 + 38),
-	.vdisplay = 1800,
-	.vsync_start = 1800 + 26,
-	.vsync_end = 1800 + 26 + 2,
-	.vtotal = 1800 + 26 + 2 + 118,
-	.width_mm = 301,
-	.height_mm = 188,
-	.type = DRM_MODE_TYPE_DRIVER,
+static const struct drm_display_mode yudi_modes[] = {
+	{
+		.clock = 2 * (1440 + 65 + 10 + 38) * (1800 + 26 + 2 + 118) * 120 / 1000,
+		.hdisplay = 2 * (1440),
+		.hsync_start = 2 * (1440 + 65),
+		.hsync_end = 2 * (1440 + 65 + 10),
+		.htotal = 2 * (1440 + 65 + 10 + 38),
+		.vdisplay = 1800,
+		.vsync_start = 1800 + 26,
+		.vsync_end = 1800 + 26 + 2,
+		.vtotal = 1800 + 26 + 2 + 118,
+		.width_mm = 301,
+		.height_mm = 188,
+		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+	},
 };
 
 static const struct panel_desc pipa_desc = {
@@ -466,9 +515,11 @@ static const struct panel_desc pipa_desc = {
 	},
 	.format = MIPI_DSI_FMT_RGB888,
 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_CLOCK_NON_CONTINUOUS,
-	.drm_mode = pipa_mode_120,
+	.modes = pipa_modes,
+	.num_modes = ARRAY_SIZE(pipa_modes),
 	.init_sequence = pipa_init_sequence,
-	.reset_sequence = pipa_reset
+	.reset_sequence = pipa_reset,
+	.has_pipa_fps_cmds = true,
 };
 
 static const struct panel_desc yudi_desc = {
@@ -491,9 +542,10 @@ static const struct panel_desc yudi_desc = {
 	},
 	.format = MIPI_DSI_FMT_RGB888,
 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST | MIPI_DSI_CLOCK_NON_CONTINUOUS | MIPI_DSI_MODE_LPM,
-	.drm_mode = yudi_mode_120,
+	.modes = yudi_modes,
+	.num_modes = ARRAY_SIZE(yudi_modes),
 	.init_sequence = yudi_init_sequence,
-	.reset_sequence = yudi_reset
+	.reset_sequence = yudi_reset,
 };
 
 static int nt36532_off(struct nt36532 *ctx)
@@ -582,6 +634,27 @@ static int nt36532_enable(struct drm_panel *panel)
 	struct device *dev = &dsi->dev;
 	int ret;
 
+	if (ctx->desc->has_pipa_fps_cmds && panel->active_crtc && panel->active_crtc->state) {
+		int vrefresh = drm_mode_vrefresh(&panel->active_crtc->state->adjusted_mode);
+		struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
+
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
+		if (vrefresh >= 140) {
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb3, 0x00);
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb2, 0x00);
+		} else if (vrefresh == 90) {
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb3, 0x80);
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb2, 0x00);
+		} else {
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb3, 0x40);
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb2, 0x91);
+		}
+		if (dsi_ctx.accum_err)
+			dev_warn(dev, "Failed to send %d Hz mode cmds: %d\n",
+				 vrefresh, dsi_ctx.accum_err);
+	}
+
 	ret = mipi_dsi_dcs_set_display_on(dsi);
 	if (ret < 0) {
 		dev_err(dev, "Failed to set display on: %d\n", ret);
@@ -637,9 +710,26 @@ static int nt36532_get_modes(struct drm_panel *panel,
 					struct drm_connector *connector)
 {
 	struct nt36532 *ctx = to_nt36532(panel);
-	const struct drm_display_mode *mode;
-	mode = &(ctx->desc->drm_mode);
-	return drm_connector_helper_get_modes_fixed(connector, mode);
+	unsigned int i;
+	int count = 0;
+
+	for (i = 0; i < ctx->desc->num_modes; i++) {
+		struct drm_display_mode *mode;
+
+		mode = drm_mode_duplicate(connector->dev, &ctx->desc->modes[i]);
+		if (!mode)
+			return -ENOMEM;
+
+		drm_mode_set_name(mode);
+		if (i == 0) {
+			connector->display_info.width_mm = mode->width_mm;
+			connector->display_info.height_mm = mode->height_mm;
+		}
+		drm_mode_probed_add(connector, mode);
+		count++;
+	}
+
+	return count;
 }
 
 static const struct drm_panel_funcs nt36532_panel_funcs = {

@@ -1911,6 +1911,7 @@
 
 	bluetooth {
 		compatible = "qcom,wcn6855-bt";
+		xiaomi,liuqin-coex-nvm;
 
 		vddrfacmn-supply = <&vreg_pmu_rfa_cmn_0p8>;
 		vddaon-supply = <&vreg_pmu_aon_0p8>;
