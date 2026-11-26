@@ -459,6 +459,7 @@ enum nanosic_i2c_operation {
 	NANOSIC_I2C_VERSION_WRITE,
 	NANOSIC_I2C_VERSION_READ,
 	NANOSIC_I2C_LED_WRITE,
+	NANOSIC_I2C_NFC_WRITE,
 };
 
 struct nanosic {
@@ -563,6 +564,8 @@ static const char *nanosic_i2c_operation_name(enum nanosic_i2c_operation operati
 		return "version-read";
 	case NANOSIC_I2C_LED_WRITE:
 		return "led-write";
+	case NANOSIC_I2C_NFC_WRITE:
+		return "nfc-write";
 	default:
 		return "none";
 	}
@@ -909,6 +912,119 @@ static ssize_t bridge_health_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(bridge_health);
 
+#define NANOSIC_NFC_MAX_PAYLOAD		240
+#define NANOSIC_NFC_HDR_LEN		8
+#define NANOSIC_NFC_CHUNK_LEN		52
+
+static int nanosic_write_nfc_payload(struct nanosic *nano, const u8 *payload,
+				     size_t len)
+{
+	struct i2c_client *client = nano->client;
+	u8 all_nfc[NANOSIC_NFC_HDR_LEN + NANOSIC_NFC_MAX_PAYLOAD];
+	u8 cmd[NANOSIC_VERSION_COMMAND_LEN];
+	size_t total_len = len + NANOSIC_NFC_HDR_LEN;
+	size_t total_chunks = DIV_ROUND_UP(total_len, NANOSIC_NFC_CHUNK_LEN);
+	unsigned int sum16 = 0;
+	bool was_awake;
+	size_t i, j;
+	int ret = 0;
+
+	if (!len || len > NANOSIC_NFC_MAX_PAYLOAD)
+		return -EINVAL;
+
+	/* Wrap payload in the Xiaomi keyboard MCU's "NFC" + len + sum16 + 'T' header. */
+	all_nfc[0] = 'N';
+	all_nfc[1] = 'F';
+	all_nfc[2] = 'C';
+	all_nfc[3] = (len + 1) & 0xff;
+	all_nfc[4] = ((len + 1) >> 8) & 0xff;
+	all_nfc[5] = 0;
+	all_nfc[6] = 0;
+	all_nfc[7] = 'T';
+	memcpy(&all_nfc[NANOSIC_NFC_HDR_LEN], payload, len);
+
+	for (i = 7; i < total_len; i++)
+		sum16 += all_nfc[i];
+	all_nfc[5] = sum16 & 0xff;
+	all_nfc[6] = (sum16 >> 8) & 0xff;
+
+	guard(mutex)(&nano->lock);
+
+	if (nano->suspended)
+		return -EHOSTDOWN;
+
+	was_awake = nano->awake;
+	nanosic_wake(nano);
+	if (!was_awake)
+		usleep_range(NANOSIC_I2C_RETRY_US,
+			     NANOSIC_I2C_RETRY_US + 500);
+
+	for (i = 0; i < total_chunks; i++) {
+		size_t offset = i * NANOSIC_NFC_CHUNK_LEN;
+		size_t chunk_len = min_t(size_t, NANOSIC_NFC_CHUNK_LEN,
+					 total_len - offset);
+		u8 sum = 0;
+		struct i2c_msg msg = {
+			.addr = client->addr,
+			.len = sizeof(cmd),
+			.buf = cmd,
+		};
+
+		memset(cmd, 0, sizeof(cmd));
+		cmd[0] = client->addr;
+		cmd[1] = 0x32;
+		cmd[2] = 0x00;
+		cmd[3] = 0x4f;
+		cmd[4] = 0x31;
+		cmd[5] = 0x80;
+		cmd[6] = 0x38;
+		cmd[7] = 0x36;
+		cmd[8] = chunk_len + 2;
+		cmd[9] = total_chunks;
+		cmd[10] = i + 1;
+		memcpy(&cmd[11], &all_nfc[offset], chunk_len);
+		for (j = 3; j < 11 + chunk_len; j++)
+			sum += cmd[j];
+		cmd[11 + chunk_len] = sum;
+
+		ret = nanosic_i2c_transfer(nano, &msg, 1, NANOSIC_I2C_NFC_WRITE);
+		if (ret) {
+			usleep_range(NANOSIC_I2C_RETRY_US,
+				     NANOSIC_I2C_RETRY_US + 500);
+			ret = nanosic_i2c_transfer(nano, &msg, 1,
+						   NANOSIC_I2C_NFC_WRITE);
+		}
+		if (ret)
+			return ret;
+
+		if (i + 1 < total_chunks)
+			usleep_range(5000, 6000);
+	}
+
+	return 0;
+}
+
+static ssize_t nfc_ndef_write(struct file *filp, struct kobject *kobj,
+			      const struct bin_attribute *attr, char *buf,
+			      loff_t off, size_t count)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct nanosic *nano = dev_get_drvdata(dev);
+	int ret;
+
+	if (off != 0)
+		return -EINVAL;
+
+	ret = nanosic_write_nfc_payload(nano, (const u8 *)buf, count);
+	return ret ? ret : count;
+}
+static BIN_ATTR_WO(nfc_ndef, NANOSIC_NFC_MAX_PAYLOAD);
+
+static const struct bin_attribute *const nanosic_bin_attrs[] = {
+	&bin_attr_nfc_ndef,
+	NULL
+};
+
 static struct attribute *nanosic_attrs[] = {
 	&dev_attr_firmware_version.attr,
 	&dev_attr_bridge_health.attr,
@@ -917,6 +1033,7 @@ static struct attribute *nanosic_attrs[] = {
 
 static const struct attribute_group nanosic_attr_group = {
 	.attrs = nanosic_attrs,
+	.bin_attrs = nanosic_bin_attrs,
 };
 
 static int nanosic_hid_start(struct hid_device *hid)
