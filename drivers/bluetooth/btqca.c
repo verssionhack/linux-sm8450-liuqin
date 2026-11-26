@@ -6,6 +6,7 @@
  */
 #include <linux/module.h>
 #include <linux/firmware.h>
+#include <linux/of.h>
 #include <linux/vmalloc.h>
 
 #include <net/bluetooth/bluetooth.h>
@@ -305,10 +306,76 @@ static bool qca_get_alt_nvm_file(char *filename, size_t max_size)
 	return false;
 }
 
+static void qca_liuqin_nvm_override(struct hci_dev *hdev, u16 tag_id,
+				    u16 tag_len, u8 *data, bool is_gf)
+{
+	static const u8 liuqin_tag87_tsmc[80] = {
+		0x12, 0x12, 0x12, 0x12, 0x12, 0x12, 0x12, 0x12,
+		0x12, 0x12, 0x12, 0x12, 0x12, 0x12, 0x12, 0x12,
+		0x12, 0x12, 0x12, 0x12, 0x12, 0x12, 0x12, 0x12,
+		0x12, 0x12, 0x12, 0x12, 0x12, 0x12, 0x12, 0x12,
+		0x12, 0x12, 0x12, 0x12, 0x12, 0x12, 0x12, 0x12,
+		0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c,
+		0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0d, 0x0d, 0x0d,
+		0x0d, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e,
+		0x0e, 0x0e, 0x0d, 0x0d, 0x0d, 0x0d, 0x0d, 0x0d,
+		0x0d, 0x0d, 0x0d, 0x0d, 0x0d, 0x0c, 0x0c, 0x0c,
+	};
+
+	switch (tag_id) {
+	case 36:
+		if (is_gf && tag_len >= 14) {
+			data[12] = 0x11;
+			data[13] = 0x02;
+		} else if (!is_gf && tag_len >= 15) {
+			data[12] = 0x22;
+			data[13] = 0x01;
+			data[14] = 0x2c;
+		}
+		break;
+	case 43:
+		if (!is_gf && tag_len >= 167)
+			data[166] = 0x08;
+		break;
+	case 50:
+		if (is_gf && tag_len >= 159) {
+			data[110] = 0x19;
+			data[111] = 0x1d;
+			data[158] = 0x09;
+		} else if (!is_gf && tag_len >= 160) {
+			data[159] = 0x09;
+		}
+		break;
+	case 83:
+		if (!is_gf && tag_len >= 15) {
+			data[0] = 0x09;
+			data[1] = 0x09;
+			data[2] = 0x09;
+			memset(data + 10, 0x09, 5);
+		}
+		break;
+	case 87:
+		if (tag_len >= 80) {
+			if (is_gf) {
+				memset(data, 0x04, 40);
+				memset(data + 40, 0x05, 40);
+			} else {
+				memcpy(data, liuqin_tag87_tsmc, sizeof(liuqin_tag87_tsmc));
+			}
+			bt_dev_info(hdev, "QCA applied xiaomi,liuqin BT/WLAN coex NVM overrides (%s)",
+				    is_gf ? "GF" : "TSMC");
+		}
+		break;
+	default:
+		break;
+	}
+}
+
 static int qca_tlv_check_data(struct hci_dev *hdev,
 			       struct qca_fw_config *config,
 			       u8 *fw_data, size_t fw_size,
-			       enum qca_btsoc_type soc_type)
+			       enum qca_btsoc_type soc_type,
+			       bool is_gf)
 {
 	const u8 *data;
 	u32 type_len;
@@ -460,6 +527,13 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 				tlv_nvm->data[0] |= 0x01;
 
 				break;
+
+			default:
+				if (soc_type == QCA_WCN6855 &&
+				    of_machine_is_compatible("xiaomi,liuqin"))
+					qca_liuqin_nvm_override(hdev, tag_id, tag_len,
+								tlv_nvm->data, is_gf);
+				break;
 			}
 
 			idx += sizeof(struct tlv_type_nvm) + tag_len;
@@ -570,7 +644,7 @@ static int qca_inject_cmd_complete_event(struct hci_dev *hdev)
 static int qca_download_firmware(struct hci_dev *hdev,
 				 struct qca_fw_config *config,
 				 enum qca_btsoc_type soc_type,
-				 u8 rom_ver)
+				 u8 rom_ver, bool is_gf)
 {
 	const struct firmware *fw;
 	u8 *data;
@@ -629,7 +703,7 @@ static int qca_download_firmware(struct hci_dev *hdev,
 	memcpy(data, fw->data, size);
 	release_firmware(fw);
 
-	ret = qca_tlv_check_data(hdev, config, data, size, soc_type);
+	ret = qca_tlv_check_data(hdev, config, data, size, soc_type, is_gf);
 	if (ret)
 		goto out;
 
@@ -790,6 +864,7 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	u8 rom_ver = 0;
 	u32 soc_ver;
 	u16 boardid = 0;
+	bool is_gf;
 
 	bt_dev_dbg(hdev, "QCA setup on UART");
 
@@ -860,7 +935,10 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		}
 	}
 
-	err = qca_download_firmware(hdev, &config, soc_type, rom_ver);
+	is_gf = (soc_type == QCA_WCN6855 || soc_type == QCA_QCA2066) &&
+		((le32_to_cpu(ver.soc_id) & QCA_HSP_GF_SOC_MASK) == QCA_HSP_GF_SOC_ID);
+
+	err = qca_download_firmware(hdev, &config, soc_type, rom_ver, is_gf);
 	if (err < 0) {
 		bt_dev_err(hdev, "QCA Failed to download patch (%d)", err);
 		return err;
@@ -935,7 +1013,7 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 		}
 	}
 
-	err = qca_download_firmware(hdev, &config, soc_type, rom_ver);
+	err = qca_download_firmware(hdev, &config, soc_type, rom_ver, is_gf);
 	if (err < 0) {
 		bt_dev_err(hdev, "QCA Failed to download NVM (%d)", err);
 		return err;

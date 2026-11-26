@@ -669,6 +669,20 @@
 			regulator-max-microvolt = <1040000>;
 			regulator-always-on;
 		};
+
+		/*
+		 * 2.8 V RF antenna switch / ASD supply shared by QCA6490 WLAN
+		 * (wlan-ant-switch-supply) and Bluetooth (qcom,bt-vdd-asd-supply)
+		 * in the stock vendor DT. Keeping it enabled ensures proper
+		 * 2.4 GHz RF switch bias for BT/WLAN coexistence.
+		 */
+		pmr735a_l7: ldo7 {
+			regulator-name = "pmr735a_l7";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-boot-on;
+			regulator-always-on;
+		};
 	};
 };
 
